@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>Three.js 手势粒子系统（H / Hello / 晓）</title>
+  <style>
+    body { margin: 0; overflow: hidden; background: #000 }
+    #video { position: fixed; right: 10px; bottom: 10px; width: 220px; opacity: 0.6; border: 2px solid rgba(255,255,255,0.08); }
+    #ui { position: fixed; left: 10px; top: 10px; color: white; font-family: sans-serif; background: rgba(0,0,0,0.3); padding: 8px; border-radius: 6px; }
+  </style>
+</head>
+<body>
+<video id="video" autoplay playsinline></video>
+<div id="ui">手势：<span id="gesture">-</span> &nbsp; 粒子尺度：<span id="scale">1.00</span></div>
+<script src="https://cdn.jsdelivr.net/npm/three@0.158.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.158.0/examples/js/controls/OrbitControls.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.13.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest"></script>
+<script>
+// ========== 摄像头 ===========
+const video = document.getElementById('video');
+const gestureLabel = document.getElementById('gesture');
+const scaleLabel = document.getElementById('scale');
+navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720 } }).then(stream => {
+  video.srcObject = stream;
+});
+
+// ========== Three.js 基本设置 ===========
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(50, window.innerWidth/window.innerHeight, 0.1, 2000);
+camera.position.set(0, 0, 300);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+document.body.appendChild(renderer.domElement);
+const controls = new THREE.OrbitControls(camera, renderer.domElement);
+controls.enablePan = false; controls.enableZoom = true; controls.minDistance = 50; controls.maxDistance = 800;
+
+// ========== 粒子参数 ===========
+const PARTICLE_COUNT = 6000;
+const positions = new Float32Array(PARTICLE_COUNT * 3);
+const basePositions = new Float32Array(PARTICLE_COUNT * 3);
+for (let i = 0; i < PARTICLE_COUNT; i++) {
+  const x = (Math.random() - 0.5) * 600;
+  const y = (Math.random() - 0.5) * 300;
+  const z = (Math.random() - 0.5) * 200;
+  positions[i*3] = x; positions[i*3+1] = y; positions[i*3+2] = z;
+  basePositions[i*3] = x; basePositions[i*3+1] = y; basePositions[i*3+2] = z;
+}
+const geometry = new THREE.BufferGeometry();
+geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+const material = new THREE.PointsMaterial({ size: 1.8, vertexColors: false, opacity: 0.95, transparent: true });
+const points = new THREE.Points(geometry, material);
+scene.add(points);
+
+// ========== 文本->点 生成器 ===========
+const canvas2d = document.createElement('canvas');
+const ctx = canvas2d.getContext('2d');
+canvas2d.width = 600;
+canvas2d.height = 300;
+
+function generateTextPoints(text, fontSize = 160, sampleGap = 6, fontFamily = 'Arial') {
+  ctx.clearRect(0, 0, canvas2d.width, canvas2d.height);
+  ctx.fillStyle = 'black';
+  ctx.fillRect(0,0,canvas2d.width,canvas2d.height);
+  ctx.fillStyle = 'white';
+  ctx.textBaseline = 'middle';
+  ctx.font = `${fontSize}px ${fontFamily}`;
+  // 居中绘制
+  const metrics = ctx.measureText(text);
+  const textWidth = metrics.width;
+  ctx.fillText(text, (canvas2d.width - textWidth)/2, canvas2d.height/2);
+
+  const img = ctx.getImageData(0,0,canvas2d.width,canvas2d.height).data;
+  const pts = [];
+  for (let y = 0; y < canvas2d.height; y += sampleGap) {
+    for (let x = 0; x < canvas2d.width; x += sampleGap) {
+      const idx = (y * canvas2d.width + x) * 4;
+      if (img[idx+3] > 128) {
+        // 将画布坐标转为三维坐标平面中心化
+        pts.push({ x: (x - canvas2d.width/2) * 1.0, y: (canvas2d.height/2 - y) * 1.0, z: 0 });
+      }
+    }
+  }
+  return pts;
+}
+
+// 生成三种形状：H / Hello / 晓
+const targetShapes = {
+  '1': generateTextPoints('H', 220, 6, 'Arial'),
+  '2': generateTextPoints('Hello', 140, 6, 'Arial'),
+  '3': generateTextPoints('晓', 220, 6, 'Noto Sans SC, PingFang SC, Arial')
+};
+
+// ========== MediaPipe HandLandmarker 初始化 ===========
+let handLandmarker = null;
+(async () => {
+  const vision = await FilesetResolver.forVisionTasks(
+    'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm'
+  );
+  handLandmarker = await HandLandmarker.createFromOptions(vision, {
+    baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task' },
+    runningMode: 'VIDEO',
+    numHands: 2
+  });
+})();
+
+// ========== 手势识别逻辑 ===========
+// 1) 双手张合（掌心间距）控制粒子收缩/扩散（scale 0.4 - 1.6）
+// 2) 右手手指数量（伸展手指数）决定形状：1指->H, 2指->Hello, >=3指->晓
+
+function countExtendedFingers(landmarks) {
+  // 简化策略：对食指/中指/无名指/小指，若指尖 y < 指中（pip）y 则认为伸展（坐标系为归一化，y向下）
+  if (!landmarks) return 0;
+  const tips = [8, 12, 16, 20];
+  const pips = [6, 10, 14, 18];
+  let cnt = 0;
+  for (let i = 0; i < tips.length; i++) {
+    if (landmarks[tips[i]].y < landmarks[pips[i]].y) cnt++;
+  }
+  return cnt;
+}
+
+let currentShapeKey = '1';
+let spreadScale = 1.0; // 影响粒子偏移量
+
+function updateFromLandmarks(results) {
+  if (!results) return;
+  const hands = results.landmarks || [];
+  // 计算双手掌心距离（landmark 0）
+  if (hands.length >= 2) {
+    const a = hands[0][0];
+    const b = hands[1][0];
+    const dx = a.x - b.x;
+    const dy = a.y - b.y;
+    const dist = Math.hypot(dx, dy); // 0..~1
+    // 映射到合适的范围
+    spreadScale = THREE.MathUtils.clamp( (dist - 0.06) * 6.0, 0.4, 1.6 );
+  } else if (hands.length === 1) {
+    // 单手时用食指与掌心距离作为替代
+    const h = hands[0];
+    const dx = h[8].x - h[0].x;
+    const dy = h[8].y - h[0].y;
+    const dist = Math.hypot(dx, dy);
+    spreadScale = THREE.MathUtils.clamp( (dist - 0.03) * 8.0, 0.4, 1.6 );
+  }
+
+  // 右手（或第一只手）手指数决定形状
+  if (hands.length >= 1) {
+    const right = hands[0];
+    const extended = countExtendedFingers(right);
+    let newKey = currentShapeKey;
+    if (extended <= 1) newKey = '1';
+    else if (extended == 2) newKey = '2';
+    else newKey = '3';
+    if (newKey !== currentShapeKey) currentShapeKey = newKey;
+  }
+
+  gestureLabel.textContent = currentShapeKey === '1' ? 'H' : (currentShapeKey === '2' ? 'Hello' : '晓');
+  scaleLabel.textContent = spreadScale.toFixed(2);
+}
+
+// ========== 粒子目标与动画行为 ===========
+// 每一帧 particles 的目标点由当前 shape 的点集与一个基于spreadScale的抖动组合而成
+
+function stepParticles() {
+  const pos = geometry.attributes.position.array;
+  const pts = targetShapes[currentShapeKey];
+  const len = pts.length;
+  for (let i = 0; i < PARTICLE_COUNT; i++) {
+    const idx = i * 3;
+    // pick a target point cyclically
+    const t = pts[i % len];
+    // 根据 spreadScale 在目标点周围引入偏移，使得收缩/扩散可见
+    const jitter = (1.0 - spreadScale) * 80.0; // 当 scale 小 -> 更收缩
+    const sx = t.x + (Math.random() - 0.5) * jitter;
+    const sy = t.y + (Math.random() - 0.5) * jitter;
+    const sz = t.z + (Math.random() - 0.5) * jitter * 0.2;
+
+    // 线性插值到目标位置（平滑）
+    pos[idx] = THREE.MathUtils.lerp(pos[idx], sx, 0.12);
+    pos[idx+1] = THREE.MathUtils.lerp(pos[idx+1], sy, 0.12);
+    pos[idx+2] = THREE.MathUtils.lerp(pos[idx+2], sz, 0.12);
+  }
+  geometry.attributes.position.needsUpdate = true;
+}
+
+// ========== 动画循环 ===========
+let lastTime = performance.now();
+function animate() {
+  requestAnimationFrame(animate);
+  controls.update();
+
+  // 调用 handLandmarker 检测
+  if (handLandmarker && video.readyState >= 2) {
+    try {
+      const results = handLandmarker.detectForVideo(video, performance.now());
+      // results.landmarks 是一个数组，每项为 21 个 landmark 的数组
+      updateFromLandmarks(results);
+    } catch (e) {
+      // 某些浏览器/模型加载不稳定时捕获错误
+      // console.warn(e);
+    }
+  }
+
+  // 每帧驱动粒子朝当前目标形状移动
+  stepParticles();
+
+  renderer.render(scene, camera);
